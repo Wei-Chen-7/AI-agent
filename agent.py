@@ -117,6 +117,8 @@ def run_command(command):
         shell=True,                 # run through the shell so pipes/globs work
         capture_output=True,        # collect stdout and stderr
         text=True,                  # give us strings, not bytes
+        errors="replace",           # odd bytes in the output aren't a failure
+        stdin=subprocess.DEVNULL,   # don't let it swallow your next goal
         timeout=COMMAND_TIMEOUT,    # never hang forever
     )
 
@@ -307,7 +309,9 @@ def run_agent(client, messages):
         # Record Claude's reply in the history. We append the raw content
         # blocks unchanged — that's important, because tool_use blocks must be
         # preserved exactly so they can be matched with their results.
-        messages.append({"role": "assistant", "content": response.content})
+        # (An empty reply is skipped: the API would reject it when resent.)
+        if response.content:
+            messages.append({"role": "assistant", "content": response.content})
 
         # STEP 3: walk Claude's reply. Print text; collect tool requests.
         tool_uses = []
@@ -318,9 +322,18 @@ def run_agent(client, messages):
             elif block.type == "tool_use":
                 tool_uses.append(block)
 
+        # stop_reason says WHY Claude stopped. Anything but these two means the
+        # reply is incomplete: "max_tokens" (cut off mid-reply), "refusal", ...
+        truncated = response.stop_reason == "max_tokens"
+        incomplete = response.stop_reason not in ("end_turn", "tool_use")
+
         # STEP 4: no tool requests means Claude is done. The text we just
         # printed was its final answer, so we return.
         if not tool_uses:
+            if truncated:
+                print(f"\n[stopped] The reply was cut off at MAX_TOKENS ({MAX_TOKENS}).")
+            elif incomplete:
+                print(f"\n[stopped] Claude did not finish: {response.stop_reason}.")
             return
 
         # STEP 5: run each requested tool and gather the results.
@@ -328,7 +341,16 @@ def run_agent(client, messages):
         for block in tool_uses:
             print(f"\n  → {block.name}({_short(json.dumps(block.input), 200)})")
 
-            result_text, is_error = execute_tool(block.name, block.input)
+            if incomplete:
+                # The arguments may be cut short too, e.g. write_file with half
+                # the content. Don't run it, but still answer it: every tool_use
+                # in the history needs a matching result.
+                result_text, is_error = (
+                    "Error: not run, because your reply was incomplete "
+                    f"({response.stop_reason}). If it was too long, use smaller steps."
+                ), True
+            else:
+                result_text, is_error = execute_tool(block.name, block.input)
 
             shown = _preview(result_text)
             print(_indent(("[error] " + shown) if is_error else shown))
@@ -343,6 +365,11 @@ def run_agent(client, messages):
 
         # Hand the results back as a user turn, then loop to STEP 2.
         messages.append({"role": "user", "content": tool_results})
+
+        # After a cut-off reply Claude can try again; after a refusal we stop.
+        if incomplete and not truncated:
+            print(f"\n[stopped] Claude did not finish: {response.stop_reason}.")
+            return
 
     # STEP 6: if we fall out of the for-loop, we hit the safety cap.
     print(f"\n[stopped] Reached the step limit ({MAX_STEPS}); the goal may be unfinished.")

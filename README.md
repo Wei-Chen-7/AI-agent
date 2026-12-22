@@ -102,6 +102,17 @@ REPL commands:
 The conversation persists between goals during a session, so you can give
 follow-ups like *"now add a second haiku to that file."* Use `reset` to forget.
 
+If Claude's reply is cut off (it hit `MAX_TOKENS`), the agent says so, and any
+tool request in that reply is not run, since its arguments may be incomplete.
+
+## Running the tests
+
+```bash
+python -m unittest
+```
+
+The tests use a fake client, so they need no API key and cost nothing.
+
 ## Swapping the model
 
 The model is a single clearly-marked constant near the top of `agent.py`:
